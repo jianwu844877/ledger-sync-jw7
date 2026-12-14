@@ -62,30 +62,58 @@ function pick(o, ...names) {
   return k !== undefined ? o[k] : undefined;
 }
 
-function normalizeRow(o) {
-  const size = toNum(pick(o, 'pos', 'size', 'possz', 'pos_sz', 'hold', 'amount', 'vol', 'totalpos', 'sz'));
+function normalizeRow(o, ct) {
+  const pos = toNum(pick(o, 'pos', 'size', 'possz', 'pos_sz', 'hold', 'amount', 'vol', 'totalpos', 'sz'));
   const px = toNum(pick(o, 'avgpx', 'avgprice', 'openavgpx', 'openavgprice', 'costpx', 'avg', 'price', 'opx'));
-  if (!(size > 0) || !(px > 0)) return null;
+  if (!(pos > 0) || !(px > 0)) return null;
 
   let side = String(pick(o, 'posside', 'side', 'direction', 'pos_side') || '').toLowerCase();
   if (!['long', 'short'].includes(side)) side = side.includes('short') || side === 'sell' ? 'short' : 'long';
 
   const sym = String(pick(o, 'instid', 'symbol', 'inst', 'ccy', 'contract') || 'UNKNOWN').toUpperCase();
-  return { sym, side, size, px };
+
+  // pos 为合约张数；ctVal 为每张合约面值（base 币），折算成币数；拿不到面值时退回张数
+  let size = pos;
+  if (ct && ct.cv != null && ct.cv > 0) size = pos * ct.cv;
+  const lever = toNum(pick(o, 'lever', 'leverage'));
+
+  return { sym, side, size, px, lever, ctVal: ct ? ct.cv : null };
 }
 
-function extractPositions(json) {
+function extractPositions(json, ct) {
   const out = [];
   const walk = (node) => {
     if (!node) return;
     if (Array.isArray(node)) { node.forEach(walk); return; }
     if (typeof node !== 'object') return;
-    const row = normalizeRow(node);
+    const row = normalizeRow(node, ct);
     if (row) { out.push(row); return; }
     for (const k of Object.keys(node)) walk(node[k]);
   };
   walk(json && json.data !== undefined ? json.data : json);
   return out;
+}
+
+// 合约面值（ctVal）候选路径
+const INSTRUMENT_PATHS = [
+  '/deepcoin/market/instruments?instType=SWAP',
+  '/deepcoin/market/instruments',
+];
+
+async function fetchCtVal() {
+  const map = {};
+  for (const path of INSTRUMENT_PATHS) {
+    const res = await get(path);
+    if (res.status !== 200) continue;
+    const list = listOf(res.json);
+    for (const it of list) {
+      const id = String(it.instId || it.symbol || '').toUpperCase();
+      const cv = toNum(it.ctVal);
+      if (id && cv != null) map[id] = { cv, ccy: String(it.ctValCcy || '').toLowerCase(), base: String(it.baseCcy || '').toLowerCase() };
+    }
+    if (Object.keys(map).length) break;
+  }
+  return map;
 }
 
 // 持仓接口候选路径：依次探测，第一个返回非空分仓即用
@@ -99,13 +127,14 @@ const POSITION_PATHS = [
 async function fetchPositions() {
   let rows = [];
   let usedPath = '';
+  const ct = await fetchCtVal();
   for (const path of POSITION_PATHS) {
     const res = await get(path);
     if (res.status !== 200) {
       console.log(`[positions] ${path} status=${res.status}`);
       continue;
     }
-    const got = extractPositions(res.json);
+    const got = extractPositions(res.json, ct);
     if (got.length) { rows = got; usedPath = path; break; }
     console.log(`[positions] ${path} 未解析到持仓`);
   }
