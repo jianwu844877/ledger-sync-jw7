@@ -72,13 +72,13 @@ function normalizeRow(o, ctMap) {
 
   const sym = String(pick(o, 'instid', 'symbol', 'inst', 'ccy', 'contract') || 'UNKNOWN').toUpperCase();
 
-  // pos 为合约张数；ctVal 为每张合约面值（base 币），折算成币数；拿不到面值时退回张数
+  // pos 为合约张数（App 合并弹窗口径）；ctVal 为每张合约面值（base 币），size 为折算币数；拿不到面值时退回张数
   const cv = ctMap[sym];
   let size = pos;
   if (cv != null && cv > 0) size = pos * cv;
   const lever = toNum(pick(o, 'lever', 'leverage'));
 
-  return { sym, side, size, px, lever, ctVal: cv != null ? cv : null };
+  return { sym, side, pos, size, px, lever, ctVal: cv != null ? cv : null };
 }
 
 function extractPositions(json, ctMap) {
