@@ -2,7 +2,7 @@ name: sync-balance
 
 on:
   schedule:
-    # 每 30 分钟一次（UTC 时间，与北京时间无差别，整点+半点）
+    # 每 30 分钟一次（UTC 时间，整点+半点）
     - cron: "*/30 * * * *"
   workflow_dispatch:
 
@@ -19,7 +19,7 @@ jobs:
           node-version: "20"
 
       # 只有 sync.js 成功才会往下走；失败即止，不会覆盖 balance.json
-      - name: 读取余额
+      - name: 读取余额与持仓
         env:
           DC_KEY: ${{ secrets.DC_KEY }}
           DC_SECRET: ${{ secrets.DC_SECRET }}
@@ -28,10 +28,10 @@ jobs:
           DC_BASE: https://api.deepcoin.com
         run: node sync.js
 
-      - name: 提交 balance.json
+      - name: 提交余额与持仓
         run: |
           git config user.name "balance-bot"
           git config user.email "balance-bot@users.noreply.github.com"
-          git add balance.json
-          git commit -m "update balance $(date -u +%Y-%m-%dT%H:%M:%SZ)" || echo "no change"
+          git add balance.json positions.json
+          git commit -m "update balance and positions $(date -u +%Y-%m-%dT%H:%M:%SZ)" || echo "no change"
           git push
