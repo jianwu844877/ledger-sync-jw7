@@ -62,7 +62,7 @@ function pick(o, ...names) {
   return k !== undefined ? o[k] : undefined;
 }
 
-function normalizeRow(o, ct) {
+function normalizeRow(o, ctMap) {
   const pos = toNum(pick(o, 'pos', 'size', 'possz', 'pos_sz', 'hold', 'amount', 'vol', 'totalpos', 'sz'));
   const px = toNum(pick(o, 'avgpx', 'avgprice', 'openavgpx', 'openavgprice', 'costpx', 'avg', 'price', 'opx'));
   if (!(pos > 0) || !(px > 0)) return null;
@@ -73,20 +73,21 @@ function normalizeRow(o, ct) {
   const sym = String(pick(o, 'instid', 'symbol', 'inst', 'ccy', 'contract') || 'UNKNOWN').toUpperCase();
 
   // pos 为合约张数；ctVal 为每张合约面值（base 币），折算成币数；拿不到面值时退回张数
+  const cv = ctMap[sym];
   let size = pos;
-  if (ct && ct.cv != null && ct.cv > 0) size = pos * ct.cv;
+  if (cv != null && cv > 0) size = pos * cv;
   const lever = toNum(pick(o, 'lever', 'leverage'));
 
-  return { sym, side, size, px, lever, ctVal: ct ? ct.cv : null };
+  return { sym, side, size, px, lever, ctVal: cv != null ? cv : null };
 }
 
-function extractPositions(json, ct) {
+function extractPositions(json, ctMap) {
   const out = [];
   const walk = (node) => {
     if (!node) return;
     if (Array.isArray(node)) { node.forEach(walk); return; }
     if (typeof node !== 'object') return;
-    const row = normalizeRow(node, ct);
+    const row = normalizeRow(node, ctMap);
     if (row) { out.push(row); return; }
     for (const k of Object.keys(node)) walk(node[k]);
   };
@@ -102,18 +103,25 @@ const INSTRUMENT_PATHS = [
 
 async function fetchCtVal() {
   const map = {};
+  const debug = { paths: [] };
   for (const path of INSTRUMENT_PATHS) {
     const res = await get(path);
+    debug.paths.push({ path, status: res.status, head: String(res.raw || '').slice(0, 160) });
     if (res.status !== 200) continue;
-    const list = listOf(res.json);
-    for (const it of list) {
-      const id = String(it.instId || it.symbol || '').toUpperCase();
-      const cv = toNum(it.ctVal);
-      if (id && cv != null) map[id] = { cv, ccy: String(it.ctValCcy || '').toLowerCase(), base: String(it.baseCcy || '').toLowerCase() };
-    }
+    const walk = (node) => {
+      if (!node) return;
+      if (Array.isArray(node)) { node.forEach(walk); return; }
+      if (typeof node !== 'object') return;
+      const id = String(node.instId || node.symbol || '').toUpperCase();
+      const cv = toNum(node.ctVal);
+      if (id && cv != null) map[id] = cv;
+      for (const k of Object.keys(node)) walk(node[k]);
+    };
+    walk(res.json && res.json.data !== undefined ? res.json.data : res.json);
     if (Object.keys(map).length) break;
   }
-  return map;
+  debug.count = Object.keys(map).length;
+  return { map, debug };
 }
 
 // 持仓接口候选路径：依次探测，第一个返回非空分仓即用
@@ -127,7 +135,7 @@ const POSITION_PATHS = [
 async function fetchPositions() {
   let rows = [];
   let usedPath = '';
-  const ct = await fetchCtVal();
+  const { map: ct, debug: ctDebug } = await fetchCtVal();
   for (const path of POSITION_PATHS) {
     const res = await get(path);
     if (res.status !== 200) {
@@ -138,7 +146,7 @@ async function fetchPositions() {
     if (got.length) { rows = got; usedPath = path; break; }
     console.log(`[positions] ${path} 未解析到持仓`);
   }
-  return { rows, usedPath };
+  return { rows, usedPath, ctDebug };
 }
 
 async function main() {
@@ -203,6 +211,7 @@ async function main() {
       updated_at: new Date().toISOString(),
       source: 'deepcoin',
       used_path: pos.usedPath,
+      ct_debug: pos.ctDebug,
     };
     fs.writeFileSync('positions.json', JSON.stringify({ v: 2, enc: encrypt(posPayload, ENC_KEY) }, null, 2) + '\n');
     console.log(`ok total=${total} wallet=${wallet} positions=${pos.rows.length} via ${pos.usedPath || 'none'}`);
