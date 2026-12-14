@@ -1,8 +1,6 @@
-// Deepcoin 余额同步（稳健版）
-// 输出两个口径：
-//   total  = 合约权益（含浮动盈亏）+ 资金账户 → 首页「总资产」
-//   wallet = 合约钱包余额（不含浮动盈亏）+ 资金账户 → 「钱包余额」
-// 重要原则：任何异常都不写 balance.json，直接退出（失败即止，绝不覆盖上一次成功的数据）
+// Deepcoin 同步（余额 + 持仓，稳健版）
+// 原则：余额任何异常都不覆盖上一次成功的 balance.json（失败即止）；
+//       持仓单独写入 positions.json，持仓读取失败不影响余额。
 
 const crypto = require('crypto');
 const fs = require('fs');
@@ -58,6 +56,62 @@ function encrypt(obj, pass) {
   return Buffer.concat([iv, tag, enc]).toString('base64');
 }
 
+// ── 持仓归一化 ─────────────────────────────────────────────
+function pick(o, ...names) {
+  const k = Object.keys(o).find((x) => names.includes(x.toLowerCase()));
+  return k !== undefined ? o[k] : undefined;
+}
+
+function normalizeRow(o) {
+  const size = toNum(pick(o, 'pos', 'size', 'possz', 'pos_sz', 'hold', 'amount', 'vol', 'totalpos', 'sz'));
+  const px = toNum(pick(o, 'avgpx', 'avgprice', 'openavgpx', 'openavgprice', 'costpx', 'avg', 'price', 'opx'));
+  if (!(size > 0) || !(px > 0)) return null;
+
+  let side = String(pick(o, 'posside', 'side', 'direction', 'pos_side') || '').toLowerCase();
+  if (!['long', 'short'].includes(side)) side = side.includes('short') || side === 'sell' ? 'short' : 'long';
+
+  const sym = String(pick(o, 'instid', 'symbol', 'inst', 'ccy', 'contract') || 'UNKNOWN').toUpperCase();
+  return { sym, side, size, px };
+}
+
+function extractPositions(json) {
+  const out = [];
+  const walk = (node) => {
+    if (!node) return;
+    if (Array.isArray(node)) { node.forEach(walk); return; }
+    if (typeof node !== 'object') return;
+    const row = normalizeRow(node);
+    if (row) { out.push(row); return; }
+    for (const k of Object.keys(node)) walk(node[k]);
+  };
+  walk(json && json.data !== undefined ? json.data : json);
+  return out;
+}
+
+// 持仓接口候选路径：依次探测，第一个返回非空分仓即用
+const POSITION_PATHS = [
+  '/deepcoin/account/positions?instType=SWAP',
+  '/deepcoin/account/positions',
+  '/deepcoin/trade/position?instType=SWAP',
+  '/deepcoin/trade/positions',
+];
+
+async function fetchPositions() {
+  let rows = [];
+  let usedPath = '';
+  for (const path of POSITION_PATHS) {
+    const res = await get(path);
+    if (res.status !== 200) {
+      console.log(`[positions] ${path} status=${res.status}`);
+      continue;
+    }
+    const got = extractPositions(res.json);
+    if (got.length) { rows = got; usedPath = path; break; }
+    console.log(`[positions] ${path} 未解析到持仓`);
+  }
+  return { rows, usedPath };
+}
+
 async function main() {
   // 1) 密钥缺失 → 直接失败，不写文件
   if (!KEY || !SECRET || !ENC_KEY) {
@@ -103,20 +157,33 @@ async function main() {
     process.exit(1);
   }
 
-  const payload = {
+  const balancePayload = {
     total,
     wallet,
     currency: 'USD',
     source: 'deepcoin',
     updated_at: new Date().toISOString(),
   };
+  fs.writeFileSync('balance.json', JSON.stringify({ v: 2, enc: encrypt(balancePayload, ENC_KEY) }, null, 2) + '\n');
 
-  fs.writeFileSync('balance.json', JSON.stringify({ v: 2, enc: encrypt(payload, ENC_KEY) }, null, 2) + '\n');
-  console.log('ok total=' + total + ' wallet=' + wallet);
+  // 5) 持仓（独立写入；失败不影响已落盘的余额）
+  try {
+    const pos = await fetchPositions();
+    const posPayload = {
+      positions: pos.rows,
+      updated_at: new Date().toISOString(),
+      source: 'deepcoin',
+      used_path: pos.usedPath,
+    };
+    fs.writeFileSync('positions.json', JSON.stringify({ v: 2, enc: encrypt(posPayload, ENC_KEY) }, null, 2) + '\n');
+    console.log(`ok total=${total} wallet=${wallet} positions=${pos.rows.length} via ${pos.usedPath || 'none'}`);
+  } catch (e) {
+    console.error('持仓读取失败（不影响余额）：' + String(e && e.message ? e.message : e));
+  }
 }
 
 main().catch((e) => {
-  // 失败即止：不写 balance.json，让 workflow 以失败收场（GitHub 会发失败通知）
+  // 失败即止：不写 balance.json，让 workflow 以失败收场
   console.error('同步失败：' + String(e && e.stack ? e.stack : e));
   process.exit(1);
 });
